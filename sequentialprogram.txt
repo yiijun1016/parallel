@@ -1,0 +1,94 @@
+#include <iostream>
+#include <random>
+#include <chrono>
+#include <iomanip>
+#include <cmath>
+#include <cstdint>
+
+using namespace std;
+using namespace chrono;
+
+int main()
+{
+    // Problem size in bytes
+    uint64_t problemSizeBytes;
+
+    cout << "MONTE CARLO PI ESTIMATION (SEQUENTIAL)" << endl;
+    cout << "Enter problem size (bytes): ";
+    cin >> problemSizeBytes;
+
+    if (cin.fail() || problemSizeBytes < 16)
+    {
+        cout << "Please enter a valid problem size (at least 16 bytes)." << endl;
+        return 1;
+    }
+
+    // Each random point uses 16 bytes (x and y coordinates)
+    uint64_t totalPoints = problemSizeBytes / 16;
+
+    if (totalPoints == 0)
+    {
+        cout << "Problem size is too small." << endl;
+        return 1;
+    }
+
+    // Random number generator
+    mt19937_64 generator(12345);
+    uniform_real_distribution<double> distribution(0.0, 1.0);
+
+    uint64_t insideCircle = 0;
+
+    // Start measuring execution time
+    auto startTime = steady_clock::now();
+
+    // Sequential Monte Carlo simulation
+    for (uint64_t i = 0; i < totalPoints; i++)
+    {
+        double x = distribution(generator);
+        double y = distribution(generator);
+
+        if ((x * x + y * y) <= 1.0)
+        {
+            insideCircle++;
+        }
+      
+    }
+
+    // Stop measuring execution time
+    auto endTime = steady_clock::now();
+
+    // Calculate estimated Pi
+    double piEstimate =
+        4.0 * static_cast<double>(insideCircle) / totalPoints;
+
+    // Calculate execution time
+    double executionTime =
+        duration<double>(endTime - startTime).count();
+
+    double executionTimeMs = executionTime * 1000.0;
+
+    // Calculate error
+    double actualPi = 3.14159265358979323846;
+    double absoluteError = abs(piEstimate - actualPi);
+
+    cout << fixed << setprecision(10);
+
+    cout << "\n========== RESULTS ==========" << endl;
+    cout << "Problem Size: " << problemSizeBytes << " bytes" << endl;
+    cout << "Total random points: " << totalPoints << endl;
+    cout << "Points inside circle: " << insideCircle << endl;
+    cout << "Points outside circle: "
+        << totalPoints - insideCircle << endl;
+
+    cout << "Estimated Pi: " << piEstimate << endl;
+    cout << "Actual Pi: " << actualPi << endl;
+    cout << "Absolute Error: " << absoluteError << endl;
+
+    cout << "\n========== PERFORMANCE ==========" << endl;
+    cout << setprecision(6);
+    cout << "Execution Time: " << executionTime << " seconds" << endl;
+    cout << "Execution Time: " << executionTimeMs << " ms" << endl;
+
+    return 0;
+}
+

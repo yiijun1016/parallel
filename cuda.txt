@@ -1,0 +1,229 @@
+%%writefile pi_cuda.cu
+#include <iostream>
+#include <chrono>
+#include <iomanip>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <algorithm>
+#include <random>
+#include <cuda_runtime.h>
+
+using namespace std;
+using namespace chrono;
+
+#define CUDA_CHECK(call)                                                      \
+    do {                                                                      \
+        cudaError_t err = (call);                                             \
+        if (err != cudaSuccess) {                                             \
+            cerr << "CUDA error: " << cudaGetErrorString(err)                 \
+                 << " at line " << __LINE__ << endl;                          \
+            exit(1);                                                          \
+        }                                                                     \
+    } while (0)
+
+// KERNEL: each thread tests a strided share of the points copied to the GPU,
+// then a block reduction + one atomicAdd per block.
+__global__ void monteCarloKernel(const double2* pts, uint64_t n,
+                                 unsigned long long* result)
+{
+    extern __shared__ unsigned long long sdata[];
+
+    unsigned int tid = threadIdx.x;
+    uint64_t gid     = (uint64_t)blockIdx.x * blockDim.x + tid;
+    uint64_t stride  = (uint64_t)gridDim.x * blockDim.x;
+
+    unsigned long long local = 0;
+    for (uint64_t i = gid; i < n; i += stride)
+    {
+        double2 p = pts[i];
+        if (p.x * p.x + p.y * p.y <= 1.0)
+            local++;
+    }
+
+    sdata[tid] = local;
+    __syncthreads();
+
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) atomicAdd(result, sdata[0]);
+}
+
+// Usage: ./pi_cuda [gpuMemLimitMB] [blocks] [threadsPerBlock] [Ts_ms]
+//   argv[1] = GPU memory limit in MB (0 = use real free memory)
+//   argv[2] = number of blocks       (default: SMs * 8)
+//   argv[3] = threads per block      (default: 256, power of 2, 1..1024)
+//   argv[4] = sequential time Ts in ms (optional, prints speedup/efficiency)
+int main(int argc, char* argv[])
+{
+    uint64_t problemSizeBytes;
+
+    cout << "MONTE CARLO PI ESTIMATION (CUDA)" << endl;
+    cout << "Enter problem size (bytes): ";
+    cin >> problemSizeBytes;
+
+    if (cin.fail() || problemSizeBytes < 16)
+    {
+        cout << "Please enter a valid problem size (at least 16 bytes)." << endl;
+        return 1;
+    }
+
+    // Each random point = 16 bytes (x and y as doubles)
+    const uint64_t BYTES_PER_POINT = 16;
+    uint64_t totalPoints = problemSizeBytes / BYTES_PER_POINT;
+
+    cudaFree(0);   // initialise CUDA context before timing
+
+    // ---------------- GPU memory & chunking ----------------
+    size_t freeMem = 0, totalMem = 0;
+    CUDA_CHECK(cudaMemGetInfo(&freeMem, &totalMem));
+
+    uint64_t usableGpuBytes = (uint64_t)(freeMem * 0.8);
+    if (argc > 1)
+    {
+        uint64_t limitMB = strtoull(argv[1], nullptr, 10);
+        if (limitMB > 0)
+            usableGpuBytes = limitMB * 1024ULL * 1024ULL;
+    }
+
+    uint64_t chunkPoints = max<uint64_t>(1, min(usableGpuBytes / BYTES_PER_POINT, totalPoints));
+    uint64_t numChunks   = (totalPoints + chunkPoints - 1) / chunkPoints;
+
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+
+    // ---------------- Thread configuration (set BEFORE timing) ----------------
+    int threadsPerBlock = 256;
+    int blocks = prop.multiProcessorCount * 8;
+    if (argc > 2) blocks          = atoi(argv[2]);
+    if (argc > 3) threadsPerBlock = atoi(argv[3]);
+
+    if (blocks < 1 || threadsPerBlock < 1 || threadsPerBlock > 1024 ||
+        (threadsPerBlock & (threadsPerBlock - 1)) != 0)
+    {
+        cout << "Invalid config: blocks must be >= 1 and threadsPerBlock must be "
+                "a power of 2 between 1 and 1024." << endl;
+        return 1;
+    }
+    const uint64_t totalThreads = (uint64_t)blocks * threadsPerBlock;
+
+    cout << "\n========== GPU INFO ==========" << endl;
+    cout << "GPU: " << prop.name << endl;
+    cout << "GPU total memory: " << totalMem / (1024.0 * 1024.0) << " MB" << endl;
+    cout << "GPU free memory : " << freeMem / (1024.0 * 1024.0) << " MB" << endl;
+    cout << "Chunks          : " << numChunks
+         << " (" << chunkPoints << " points each)" << endl;
+    cout << "Blocks          : " << blocks << endl;
+    cout << "Threads/block   : " << threadsPerBlock << endl;
+    cout << "Total threads   : " << totalThreads << endl;
+
+    // Host buffer (one chunk) and device buffers
+    double* h_pts = (double*)malloc(chunkPoints * BYTES_PER_POINT);
+    if (!h_pts)
+    {
+        cerr << "Host allocation failed. Use a smaller GPU memory limit "
+                "(argv[1], in MB) so each chunk is smaller." << endl;
+        return 1;
+    }
+
+    double2* d_pts;
+    unsigned long long* d_count;
+    CUDA_CHECK(cudaMalloc(&d_pts, chunkPoints * BYTES_PER_POINT));
+    CUDA_CHECK(cudaMalloc(&d_count, sizeof(unsigned long long)));
+
+    cudaEvent_t e0, e1, e2, e3;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventCreate(&e2); cudaEventCreate(&e3);
+
+    mt19937_64 rng(12345);
+    uniform_real_distribution<double> dist(0.0, 1.0);
+
+    uint64_t insideCircle = 0;
+    float h2dMs = 0, kernelMs = 0, d2hMs = 0;
+    double hostRngMs = 0;
+
+    auto startTime = steady_clock::now();
+
+    uint64_t remaining = totalPoints;
+    for (uint64_t c = 0; c < numChunks; c++)
+    {
+        uint64_t n = min(chunkPoints, remaining);
+
+        // 0) Host generates this chunk of random points
+        auto r0 = steady_clock::now();
+        for (uint64_t k = 0; k < 2 * n; k++)
+            h_pts[k] = dist(rng);
+        auto r1 = steady_clock::now();
+        hostRngMs += duration<double, milli>(r1 - r0).count();
+
+        unsigned long long h_count = 0;
+        CUDA_CHECK(cudaMemcpy(d_count, &h_count, sizeof(unsigned long long),
+                              cudaMemcpyHostToDevice));
+
+        // 1) cudaMemcpy host -> device (points)
+        cudaEventRecord(e0);
+        CUDA_CHECK(cudaMemcpy(d_pts, h_pts, n * BYTES_PER_POINT,
+                              cudaMemcpyHostToDevice));
+        cudaEventRecord(e1);
+
+        // 2) Kernel launch
+        monteCarloKernel<<<blocks, threadsPerBlock,
+                           threadsPerBlock * sizeof(unsigned long long)>>>(
+            d_pts, n, d_count);
+        CUDA_CHECK(cudaGetLastError());
+        cudaEventRecord(e2);
+
+        // 3) cudaMemcpy device -> host (count)
+        CUDA_CHECK(cudaMemcpy(&h_count, d_count, sizeof(unsigned long long),
+                              cudaMemcpyDeviceToHost));
+        cudaEventRecord(e3);
+        cudaEventSynchronize(e3);
+
+        float t;
+        cudaEventElapsedTime(&t, e0, e1); h2dMs    += t;
+        cudaEventElapsedTime(&t, e1, e2); kernelMs += t;
+        cudaEventElapsedTime(&t, e2, e3); d2hMs    += t;
+
+        insideCircle += h_count;
+        remaining    -= n;
+    }
+
+    auto endTime = steady_clock::now();
+    cudaFree(d_pts);
+    cudaFree(d_count);
+    free(h_pts);
+
+    double piEstimate = 4.0 * static_cast<double>(insideCircle) / totalPoints;
+    double executionTime = duration<double>(endTime - startTime).count();
+    double gpuPipelineMs = h2dMs + kernelMs + d2hMs;
+
+    double actualPi = 3.14159265358979323846;
+    double absoluteError = abs(piEstimate - actualPi);
+
+    cout << fixed << setprecision(10);
+    cout << "\n========== RESULTS ==========" << endl;
+    cout << "Problem Size: " << problemSizeBytes << " bytes" << endl;
+    cout << "Total random points: " << totalPoints << endl;
+    cout << "Points inside circle: " << insideCircle << endl;
+    cout << "Points outside circle: " << totalPoints - insideCircle << endl;
+    cout << "Estimated Pi: " << piEstimate << endl;
+    cout << "Actual Pi: " << actualPi << endl;
+    cout << "Absolute Error: " << absoluteError << endl;
+
+    cout << "\n========== PERFORMANCE ==========" << endl;
+    cout << setprecision(6);
+    cout << "Total Execution Time (incl. host RNG): " << executionTime << " s ("
+         << executionTime * 1000.0 << " ms)" << endl;
+    cout << "Host random generation: " << hostRngMs << " ms" << endl;
+    cout << "cudaMemcpy H->D       : " << h2dMs << " ms" << endl;
+    cout << "Kernel execution      : " << kernelMs << " ms" << endl;
+    cout << "cudaMemcpy D->H       : " << d2hMs << " ms" << endl;
+    cout << "GPU pipeline total    : " << gpuPipelineMs << " ms" << endl;
+
+   
+    return 0;
+}

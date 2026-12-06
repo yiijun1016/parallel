@@ -1,0 +1,223 @@
+
+#include <iostream>
+#include <random>
+#include <chrono>
+#include <iomanip>
+#include <cmath>
+#include <cstdint>
+#include <omp.h>
+#include <vector>
+
+using namespace std;
+using namespace chrono;
+
+// Each thread gets a separate cache-line-aligned counter
+struct alignas(64) PaddedCounter
+{
+    uint64_t value = 0;
+};
+
+int main()
+{
+    uint64_t problemSizeBytes;
+    int strategy;
+    char tryAgain;
+    vector<PaddedCounter> counters(16);
+    do
+    {
+    cout << "MONTE CARLO PI ESTIMATION (OPENMP)" << endl;
+    cout << "1. Critical" << endl;
+    cout << "2. Atomic" << endl;
+    cout << "3. Reduction" << endl;
+    cout << "4. Padded Thread-local Counters" << endl;
+
+    cout << "Select strategy (1-4): ";
+    cin >> strategy;
+
+    cout << "Enter problem size (bytes): ";
+    cin >> problemSizeBytes;
+
+    if (cin.fail() || problemSizeBytes < 16 ||
+        strategy < 1 || strategy > 4)
+    {
+        cout << "Invalid input." << endl;
+        return 1;
+    }
+
+    uint64_t totalPoints = problemSizeBytes / 16;
+
+    uint64_t insideCircle = 0;
+
+    int threadCount = 0;
+
+    auto startTime = steady_clock::now();
+
+    // ------------------------------------
+    // STRATEGY 1: CRITICAL
+    // ------------------------------------
+    if (strategy == 1)
+    {
+#pragma omp parallel num_threads(16)
+        {
+            int id = omp_get_thread_num();
+
+#pragma omp single
+            threadCount = omp_get_num_threads();
+
+            mt19937_64 generator(12345 + id);
+            uniform_real_distribution<double> distribution(0.0, 1.0);
+
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(totalPoints); i++) {
+                double x = distribution(generator);
+                double y = distribution(generator);
+
+                if (x * x + y * y <= 1.0)
+                {
+#pragma omp critical
+                    {
+                        insideCircle++;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------
+    // STRATEGY 2: ATOMIC
+    // ------------------------------------
+    else if (strategy == 2)
+    {
+#pragma omp parallel num_threads(16)
+        {
+            int id = omp_get_thread_num();
+
+#pragma omp single
+            threadCount = omp_get_num_threads();
+
+            mt19937_64 generator(12345 + id);
+            uniform_real_distribution<double> distribution(0.0, 1.0);
+
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(totalPoints); i++) {
+                double x = distribution(generator);
+                double y = distribution(generator);
+
+                if (x * x + y * y <= 1.0)
+                {
+#pragma omp atomic
+                    insideCircle++;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------
+    // STRATEGY 3: REDUCTION
+    // ------------------------------------
+    else if (strategy == 3)
+    {
+#pragma omp parallel reduction(+:insideCircle) num_threads(16)
+        {
+            int id = omp_get_thread_num();
+
+#pragma omp single
+            threadCount = omp_get_num_threads();
+
+            mt19937_64 generator(12345 + id);
+            uniform_real_distribution<double> distribution(0.0, 1.0);
+
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(totalPoints); i++) {
+                double x = distribution(generator);
+                double y = distribution(generator);
+
+                if (x * x + y * y <= 1.0)
+                {
+                    insideCircle++;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------
+    // STRATEGY 4: PADDED COUNTERS
+    // ------------------------------------
+    else if (strategy == 4)
+    {
+        for (auto& counter : counters)
+        {
+            counter.value = 0;
+        } //prevent affect the next result
+
+#pragma omp parallel num_threads(16)
+        {
+            int id = omp_get_thread_num();
+
+#pragma omp single
+            threadCount = omp_get_num_threads();
+
+            mt19937_64 generator(12345 + id);
+            uniform_real_distribution<double> distribution(0.0, 1.0);
+
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(totalPoints); i++) {
+                double x = distribution(generator);
+                double y = distribution(generator);
+
+                if (x * x + y * y <= 1.0)
+                {
+                    counters[id].value++;
+                }
+            }
+        }
+
+        // Combine each thread's counter
+        for (const auto& counter : counters)
+        {
+            insideCircle += counter.value;
+        }
+    }
+
+    auto endTime = steady_clock::now();
+
+    // Calculate estimated Pi
+    double piEstimate =
+        4.0 * static_cast<double>(insideCircle) / totalPoints;
+
+    double actualPi = 3.14159265358979323846;
+    double absoluteError = abs(piEstimate - actualPi);
+
+    double executionTime =
+        duration<double>(endTime - startTime).count();
+
+    double executionTimeMs = executionTime * 1000.0;
+
+    cout << fixed << setprecision(10);
+
+    cout << "\n========== RESULTS ==========" << endl;
+    cout << "Problem Size: " << problemSizeBytes << " bytes" << endl;
+    cout << "Total random points: " << totalPoints << endl;
+    cout << "Points inside circle: " << insideCircle << endl;
+    cout << "Points outside circle: "
+        << totalPoints - insideCircle << endl;
+
+    cout << "Estimated Pi: " << piEstimate << endl;
+    cout << "Actual Pi: " << actualPi << endl;
+    cout << "Absolute Error: " << absoluteError << endl;
+
+    cout << "\n========== PERFORMANCE ==========" << endl;
+    cout << "OpenMP Threads: " << threadCount << endl;
+    cout << "Selected Strategy: " << strategy << endl;
+
+    cout << setprecision(6);
+    cout << "Execution Time: " << executionTime << " seconds" << endl;
+    cout << "Execution Time: " << executionTimeMs << " ms" << endl;
+
+    cout << "\nDo you want to try another strategy? (Y/N): ";
+    cin >> tryAgain;
+
+    } while (tryAgain == 'Y' || tryAgain == 'y');
+
+    return 0;
+}
